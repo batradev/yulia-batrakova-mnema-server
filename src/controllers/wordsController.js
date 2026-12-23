@@ -1,217 +1,100 @@
-const OpenAI = require("openai");
+const { randomUUID } = require("node:crypto");
+const fs = require("node:fs/promises");
+const path = require("node:path");
 const db = require("../db");
-const axios = require("axios");
-const fs = require("fs");
-const path = require("path");
-const { v4: uuidv4 } = require("uuid");
-const { generatePrompt } = require("../prompts/promptTemplate");
+const { generateCards, generateIllustration } = require("../generation");
 
-const openai = new OpenAI({
-  apiKey: process.env.OPENAI_API_KEY,
+// This demo runs in one process. Don't start a second paid request on a double click.
+const busy = new Set();
+function withDeck(handler, paid = false) {
+  return async (req, res) => {
+    const user = req.user;
+    const id = Number(req.params.deckId);
+    if (String(user.id) !== req.params.userId || !Number.isSafeInteger(id) || id < 1) {
+      return res.status(404).json({ error: "Deck not found." });
+    }
+    if (paid && busy.has(user.id)) return res.status(409).json({ error: "A request is already running. Try again shortly." });
+    if (paid) busy.add(user.id);
+    try {
+      const deck = await db("decks").where({ id, user_id: user.id }).first();
+      if (!deck) return res.status(404).json({ error: "Deck not found." });
+      return await handler(req, res, deck);
+    } catch (err) {
+      console.error("Card request failed", err.status, err.code, err.param);
+      const limited = err.status === 429;
+      res.status(limited ? 429 : 502).json({
+        error: limited ? "Demo generation limit reached. Try again later." : "Could not finish your cards. Please try again.",
+      });
+    } finally {
+      if (paid) busy.delete(user.id);
+    }
+  };
+}
+
+const addWords = withDeck(async (req, res, deck) => {
+  const { words } = req.body;
+  const userId = req.user.id;
+  if (!Array.isArray(words) || !words.length || words.length > 15 ||
+      words.some(w => typeof w !== "string" || !w.trim() || w.length > 100)) {
+    return res.status(400).json({ error: "Enter 1–15 words or short phrases, up to 100 characters each." });
+  }
+  if (!req.user.is_admin) {
+    const { count } = await db("words").join("decks", "decks.id", "words.deck_id")
+      .where("decks.user_id", userId).count("words.id as count").first();
+    if (Number(count) + words.length > 15) {
+      return res.status(403).json({ error: "The demo allows 15 cards. You have " + Math.max(0, 15 - count) + " left." });
+    }
+  }
+  const language = id => db("languages").where({ id }).first("name");
+  const [native, target, interests, professions] = await Promise.all([
+    language(deck.native_language_id), language(deck.target_language_id),
+    db("users_interests").join("interests", "users_interests.interest_id", "interests.id")
+      .where("users_interests.user_id", userId).limit(5).pluck("interests.name"),
+    db("users_professions").join("professions", "users_professions.profession_id", "professions.id")
+      .where("users_professions.user_id", userId).limit(3).pluck("professions.name"),
+  ]);
+  const cards = await generateCards({
+    native: native.name, target: target.name, interests, professions, words: words.map(w => w.trim()),
+  });
+  await db("words").insert(cards.map(card => ({ ...card, deck_id: deck.id })));
+  res.json({ message: "Words processed successfully" });
+}, true);
+
+async function illustrate(card) {
+  if (card.image_path) return card.image_path;
+  const bytes = await generateIllustration(card);
+  const name = randomUUID() + ".webp";
+  const filename = path.join(__dirname, "../../server_assets", name);
+  const url = process.env.BACKEND_URL + "/server_assets/" + name;
+  await fs.writeFile(filename, bytes, { flag: "wx" });
+  try {
+    const updated = await db("words").where({ id: card.id, deck_id: card.deck_id }).update({ image_path: url });
+    if (!updated) throw new Error("Card removed");
+  } catch (err) {
+    await fs.unlink(filename).catch(() => {});
+    throw err;
+  }
+  return url;
+}
+
+const generateImages = withDeck(async (req, res, deck) => {
+  const { words } = req.body;
+  if (!Array.isArray(words) || !words.length || words.length > 5 ||
+      words.some(w => !Number.isSafeInteger(w?.id) || w.id < 1)) {
+    return res.status(400).json({ error: "Select 1–5 cards." });
+  }
+  const cards = await db("words").where({ deck_id: deck.id }).whereIn("id", words.map(w => w.id));
+  if (cards.length !== words.length) return res.status(400).json({ error: "Choose distinct cards from this deck." });
+  const results = await Promise.allSettled(cards.map(illustrate));
+  const failed = results.find(r => r.status === "rejected");
+  if (failed) throw failed.reason;
+  res.json({ data: cards.map((card, i) => ({ word: card.word, imagePath: results[i].value })) });
+}, true);
+
+const getWords = withDeck(async (req, res, deck) => {
+  if (!["results", "visuals"].includes(req.query.type)) return res.status(400).json({ error: "Invalid card view." });
+  res.json(await db("words").where({ deck_id: deck.id }).orderBy("id")
+    .select("id", "word", "translation", "mnemonic_desc", "image_path"));
 });
 
-const addWords = async (req, res) => {
-  const { words, deck_id } = req.body;
-  const user_id = req.user.id;
-  if (!req.user.is_admin) {
-    const wordCountResult = await db("words")
-      .count("words.id as count")
-      .join("decks", "decks.id", "=", "words.deck_id")
-      .where("decks.user_id", req.user.id)
-      .first();
-
-    const wordCount = wordCountResult.count;
-
-    if (wordCount >= 15) {
-      return res
-        .status(403)
-        .json({
-          error:
-            "Word limit exceeded. In this test version, you can only add up to 15 words. We're working on expanding this limit soon!",
-        });
-    }
-
-    if (wordCount + words.length > 15) {
-      return res.status(403).json({
-        error: `In this test version, you can only add ${
-          15 - wordCount
-        } more words. Stay tuned for improvements as we work to remove this limitation!`,
-      });
-    }
-  }
-
-  const deck = await db("decks").where({ id: deck_id }).first();
-  const { native_language_id, target_language_id } = deck;
-
-  const nativeLanguage = await db("languages")
-    .where({ id: native_language_id })
-    .first();
-  const targetLanguage = await db("languages")
-    .where({ id: target_language_id })
-    .first();
-
-  const nativeLanguageName = nativeLanguage.name;
-  const targetLanguageName = targetLanguage.name;
-
-  const interestsRows = await db("users_interests")
-    .join("interests", "users_interests.interest_id", "=", "interests.id")
-    .where("users_interests.user_id", user_id)
-    .select("interests.name");
-
-  const interests = interestsRows.map((row) => row.name).join(", ");
-
-  const professionsRows = await db("users_professions")
-    .join(
-      "professions",
-      "users_professions.profession_id",
-      "=",
-      "professions.id"
-    )
-    .where("users_professions.user_id", user_id)
-    .select("professions.name");
-
-  const professions = professionsRows.map((row) => row.name).join(", ");
-
-  const combinedPrompt = generatePrompt(
-    nativeLanguageName,
-    targetLanguageName,
-    interests,
-    professions,
-    words
-  );
-
-  const completionResponse = await openai.chat.completions.create({
-    model: "gpt-4o-mini-2024-07-18",
-    messages: [
-      {
-        role: "system",
-        content:
-          "You are an assistant that always provides responses in valid JSON format.",
-      },
-      {
-        role: "user",
-        content: combinedPrompt,
-      },
-    ],
-  });
-  console.log(
-    "Chat response: ",
-    completionResponse.choices[0]?.message?.content
-  );
-
-  words_data = JSON.parse(completionResponse.choices[0]?.message?.content);
-  words_data.map(async (record) => {
-    await db("words").insert({ ...record, deck_id });
-  });
-
-  res.status(200).json({ message: "Words processed successfully" });
-};
-
-const generateImages = async (req, res) => {
-  try {
-    const { words } = req.body;
-
-    if (!words || words.length === 0) {
-      return res
-        .status(400)
-        .json({ error: "No words provided for image generation" });
-    }
-
-    const assetsDir = path.join(__dirname, "../../server_assets");
-
-    const dallEResponses = await Promise.all(
-      words.map(async (word) => {
-        const promptText = `Generate a detailed visual image based on this mnemonic description: ${word.mnemonic_desc}`;
-
-        const imageResponse = await axios.post(
-          "https://api.openai.com/v1/images/generations",
-          {
-            model: "dall-e-3",
-            prompt: promptText,
-            n: 1,
-            size: "1024x1024",
-          },
-          {
-            headers: {
-              Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
-              "Content-Type": "application/json",
-            },
-          }
-        );
-
-        const imageUrl = imageResponse.data.data[0].url;
-        const imageName = `${uuidv4()}.png`;
-        const imagePath = path.join(assetsDir, imageName);
-        await downloadImage(imageUrl, imagePath);
-
-        const imageUrlPath = `${process.env.BACKEND_URL}/server_assets/${imageName}`;
-
-        await db("words")
-          .where({ id: word.id })
-          .update({ image_path: imageUrlPath });
-
-        return { word: word.word, imagePath: imageUrlPath };
-      })
-    );
-
-    res
-      .status(200)
-      .json({ message: "Images generated successfully", data: dallEResponses });
-    console.log(dallEResponses);
-  } catch (error) {
-    console.error("Error generating images:", error);
-    res.status(500).json({ error: "Failed to generate images" });
-  }
-};
-
-const downloadImage = async (url, filepath) => {
-  const response = await axios({
-    url,
-    responseType: "stream",
-  });
-
-  return new Promise((resolve, reject) => {
-    const writer = fs.createWriteStream(filepath);
-    response.data.pipe(writer);
-    writer.on("finish", resolve);
-    writer.on("error", reject);
-  });
-};
-
-const getWords = async (req, res) => {
-  try {
-    const { userId, deckId } = req.params;
-    const { type } = req.query;
-
-    if (!deckId) {
-      return res.status(400).json({ error: "Deck ID is required" });
-    }
-
-    if (type === "results") {
-      const words = await db("words")
-        .where({ deck_id: deckId })
-        .select("id", "word", "translation", "mnemonic_desc");
-
-      return res.status(200).json(words);
-    } else if (type === "visuals") {
-      const visuals = await db("words")
-        .where({ deck_id: deckId })
-        .select("word", "translation", "mnemonic_desc", "image_path");
-
-      return res.status(200).json(visuals);
-    } else {
-      return res
-        .status(400)
-        .json({ error: "Invalid type parameter. Use 'results' or 'visuals'." });
-    }
-  } catch (error) {
-    console.error("Error fetching words:", error);
-    res.status(500).json({ error: "Failed to fetch words" });
-  }
-};
-
-module.exports = {
-  addWords,
-  generateImages,
-  getWords,
-};
+module.exports = { addWords, generateImages, getWords };
