@@ -1,0 +1,51 @@
+name: mnema
+services:
+  db:
+    image: mnema-db:8.4-security-20261225
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?}
+      MYSQL_DATABASE: mnema
+      MYSQL_USER: mnema
+      MYSQL_PASSWORD: ${DB_PASSWORD:?}
+    volumes:
+      - mysql:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_PASSWORD mysql -h 127.0.0.1 -umnema -D mnema -e 'SELECT 1' >/dev/null"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+    mem_limit: 1024m
+    logging: &log
+      driver: local
+      options: {max-size: 10m, max-file: "3"}
+  api:
+    image: mnema-api:112f5f0
+    build: ./app
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file: /etc/mnema/credentials.env
+    environment:
+      PORT: 8080
+      NODE_ENV: production
+      DB_HOST: db
+      DB_PORT: 3306
+      DB_NAME: mnema
+      DB_USER: mnema
+      DB_PASSWORD: ${DB_PASSWORD:?}
+      SESSION_SECRET: ${SESSION_SECRET:?}
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - assets:/app/server_assets
+    ports:
+      - "10.84.39.10:8080:8080"
+    mem_limit: 512m
+    logging: *log
+volumes:
+  mysql:
+  assets:

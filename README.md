@@ -6,3 +6,5 @@ openssl req -new -key key.pem -out csr.pem -subj "/C=CA/ST=QC/L=Montreal/O=NoNam
 openssl x509 -req -days 365 -in csr.pem -signkey key.pem -out cert.pem
 rm csr.pem
 ```
+
+See [deployment and image builds](deploy/README.md) for the VPS setup.

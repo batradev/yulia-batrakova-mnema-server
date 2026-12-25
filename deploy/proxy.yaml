@@ -1,0 +1,18 @@
+services:
+  edge:
+    image: mnema-edge:security-20261225
+    restart: unless-stopped
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - certificates:/data
+      - config:/config
+    ports:
+      - "127.0.0.1:80:80"
+      - "127.0.0.1:443:443"
+    mem_limit: 192m
+    logging:
+      driver: local
+      options: {max-size: 10m, max-file: "3"}
+volumes:
+  certificates:
+  config:

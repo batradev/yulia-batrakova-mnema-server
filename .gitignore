@@ -3,3 +3,4 @@ node_modules/
 cert.pem
 key.pem
 server_assets/
+/deploy/edge-build/caddy
